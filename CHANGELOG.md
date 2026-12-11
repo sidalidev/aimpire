@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.8.2 (2026-12-11): signed Mac updates, a sturdier relay
+- Mac: updates are signed. Each entry of the update manifest carries a signature made with an offline key that never
+  sits on the server; the app checks it with the public key built into it before offering the update, then checks the
+  SHA-256 of the zip as before. A manifest entry without a valid signature is ignored, so a compromised server can no
+  longer announce its own zip. Godot cannot check Ed25519, so the signature is RSA 3072 (PKCS#1 v1.5, SHA-256).
+- Android does not change: the system still refuses an APK signed by another certificate.
+- Relay 0.7.0: a sync chain that no phone has ever read is erased 48 hours after its creation (the Mac recreates it at
+  its next upload). Chains created before this version are kept.
+- Relay: at most 5 live chains per IPv4 address or IPv6 /48, at most 5 waiting commands per chain from one IP address,
+  and at most 4 long waits per IP address. These counters live in memory only; the relay still never writes or logs IP
+  addresses.
+- Android: version code 12.
+
 ## 0.8.1 (2026-10-30): open source release
 - AImpire is open source: the game, the local server and the tools are under the MIT license, the relay (`relay/`) under
   the GNU AGPL v3.

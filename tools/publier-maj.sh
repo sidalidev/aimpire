@@ -7,6 +7,8 @@
 #   AIMPIRE_VPS            SSH target of the relay server, e.g. user@example.org (required to publish)
 #   AIMPIRE_RELEASES_DIR   folder on that server mounted read-only into the relay as /releases (required to publish)
 #   AIMPIRE_BASE           public URL of the relay (default https://aimpire.sidali.dev)
+#   AIMPIRE_UPDATE_KEY     offline key that signs the manifest entry (default ~/.aimpire/update-key.pem, created by
+#                          node tools/cle-maj.mjs; the Mac app refuses an update without a valid signature)
 #   AIMPIRE_PUBLIER=0      only builds update.json in build/publication/, sends nothing
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -14,7 +16,12 @@ PLAT=$1 FICHIER=$2 VERSION=$3
 NOM=${FICHIER:t}
 BASE=${AIMPIRE_BASE:-https://aimpire.sidali.dev}
 PUB=build/publication
+CLE=${AIMPIRE_UPDATE_KEY:-$HOME/.aimpire/update-key.pem}
 mkdir -p $PUB
+if [[ ! -f $CLE && ${AIMPIRE_PUBLIER:-1} != 0 ]]; then
+  echo "error: no update signing key at $CLE (node tools/cle-maj.mjs creates it; its public key goes in godot/update.gd)" >&2
+  exit 1
+fi
 
 if [[ ${AIMPIRE_PUBLIER:-1} != 0 ]]; then
   if [[ -z ${AIMPIRE_VPS:-} || -z ${AIMPIRE_RELEASES_DIR:-} ]]; then
@@ -39,12 +46,14 @@ TITRE=$(head -1 $PUB/notes.md | sed 's/^## [^:]*: *//')
 tail -n +2 $PUB/notes.md > $PUB/notes-corps.md
 
 if [[ ${AIMPIRE_PUBLIER:-1} == 0 ]]; then
+  [[ -f $CLE ]] || { echo "  no signing key at $CLE: update.json not built, nothing sent"; exit 0; }
   echo '{}' > $PUB/update-distant.json
 else
   ssh $VPS "mkdir -p $DOSSIER && cat $DOSSIER/update.json 2>/dev/null || true" > $PUB/update-distant.json
 fi
+if [[ $PLAT == mac ]]; then node tools/cle-maj.mjs --verifier; fi
 node tools/publier-maj.mjs --existant $PUB/update-distant.json --plateforme $PLAT --version $VERSION \
-  --url "$BASE/download/$NOM" --sha256 $SHA --taille $TAILLE --notes $PUB/notes-corps.md > $PUB/update.json
+  --url "$BASE/download/$NOM" --sha256 $SHA --taille $TAILLE --cle "$CLE" --notes $PUB/notes-corps.md > $PUB/update.json
 cat $PUB/update.json
 [[ ${AIMPIRE_PUBLIER:-1} == 0 ]] && { echo "  AIMPIRE_PUBLIER=0: nothing sent"; exit 0; }
 

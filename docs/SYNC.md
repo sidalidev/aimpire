@@ -177,11 +177,14 @@ License: AGPL-3.0-only (`relay/LICENSE`).
 
 ### Storage
 
-- In memory: `Map<id, { fingerprint, blob, etag, updated, cmds: [] }>`.
-- On disk: **one file per id**, `/data/<id>.json` = `{"empreinte": "<hex>", "maj": <ms>, "blob": "<base64>"}`, written
-  atomically (temporary file, fsync, rename). Reloaded at start.
+- In memory: `Map<id, { fingerprint, blob, etag, updated, created, read, cmds: [] }>`.
+- On disk: **one file per id**, `/data/<id>.json` =
+  `{"empreinte": "<hex>", "maj": <ms>, "cree": <ms>, "lue": <bool>, "blob": "<base64>"}`, written atomically
+  (temporary file, fsync, rename). Reloaded at start. A file without `lue` (relay before 0.7.0) counts as read.
 - The command queue lives in memory only (lost on restart, harmless: the phone sends again).
-- An id without a `PUT` for 30 days is purged (memory and disk). Global cap: 500 ids (beyond, 507).
+- An id without a `PUT` for 30 days is purged (memory and disk). An id that nobody has ever read (no `GET /blob`) is
+  purged 48 hours after its creation; a Mac that still publishes recreates it at its next `PUT` (same W, counted as a
+  new chain). Global cap: 500 ids (beyond, 507).
 
 ### Common headers
 
@@ -206,22 +209,29 @@ Details:
 
 - **First write**: `PUT /blob` on an unknown id checks `id == hex(SHA-256("aimpire-id" || W))[0:32]`, then creates the
   entry with the fingerprint of the received W (counts in the quota of 10 new ids per IPv4 or per IPv6 /48 per day, and
-  in the global cap of 100 new ids per day). Later writes require the same W.
+  in the global cap of 100 new ids per day, and in the cap of 5 live chains per IPv4 or IPv6 /48: 429 beyond, until one
+  of them is deleted or purged). Later writes require the same W.
 - **ETag**: `"` + `hex(SHA-256(blob))[0:32]` + `"`, computed by the relay. `GET /blob` returns it in `ETag` and adds
   `X-AImpire-Maj: <ms>` (time of the last `PUT`, relay clock, used to show "Mac silent since...").
 - **Long poll**: if `If-None-Match` matches the current blob, the request is held until the next `PUT` for this id
-  (immediate 200) or for `wait` seconds (304). At most 4 simultaneous waits per id and 200 in total; beyond, an
+  (immediate 200) or for `wait` seconds (304). At most 4 simultaneous waits per id, 4 per IP (IPv4 or IPv6 /64) and
+  200 in total; beyond, an
   immediate 304 (the phone then waits 1, 2 then 5 s before trying again, section 7). A client disconnection frees the
   wait.
-- **Command queue**: 20 at most per id. Queue full: 429, the command is not added (old ones are not dropped). The relay
-  only checks the shape of the blob (section 3). Anyone who knows the id can fill the queue with invalid commands: a
-  possible denial of service, not a breach (the Mac rejects anything without a valid mac).
+- **Command queue**: 20 at most per id, and 5 at most from one IP (IPv4 or IPv6 /64). Queue full: 429, the command is
+  not added (old ones are not dropped). The relay only checks the shape of the blob (section 3). Anyone who knows the
+  id can still send invalid commands: a possible denial of service, not a breach (the Mac rejects anything without a
+  valid mac), and it now takes at least 4 addresses to fill a queue. `POST /cmd` carries no token on purpose: phones
+  paired before 0.8.2 send none, and requiring one would cut them off until they update.
 - **Rate limits** (sliding window, in memory, 429 with `Retry-After`):
   - 600 requests per IP over 5 minutes, all routes together (a Mac and a phone on the same Wi-Fi make about 220);
   - 1 `PUT /blob` per second per id;
   - 30 `POST /cmd` per minute per IP;
   - 10 new ids per day per IPv4, or per /48 in IPv6 (a /64 costs nothing to whoever has a /48: 65,536 /64s);
-  - 100 new ids per day in total.
+  - 100 new ids per day in total;
+  - 5 live chains per IPv4 or IPv6 /48 (not a window: a slot frees when the chain is deleted or purged).
+- **IP addresses**: the counters above are keyed by IP (or prefix) in memory only. Nothing about an IP is written to
+  `/data` or to the log, and a restart forgets them all.
 - **Logs**: one line per request `method path status duration id`, the id cut to 6 characters followed by an
   ellipsis. Never W, never the body, never the IP address.
 - **`GET /`**: static page without any script, served with
@@ -467,8 +477,8 @@ Claiming an id (after its purge, or before the first write) takes W: the id is a
 
 **Accepted leaks**: the size of the blobs (to 16 KiB: switching to discreet mode may still show if it changes step),
 their times (work rhythm, a 60 s heartbeat while the Mac runs, silence when it is closed) and the IP addresses. Anyone
-who knows an id can also take its 4 long waits or the 200 of the relay: the phone then waits (1, 2, 5 s) instead of
-looping, but updates are delayed. A denial of service, not a leak.
+who knows an id can also take its 4 long waits, or with 50 addresses the 200 of the relay: the phone then waits (1, 2,
+5 s) instead of looping, but updates are delayed. A denial of service, not a leak.
 
 Lost phone: S is compromised, delete the chain on the Mac and create a new one. Encryption does not protect against an
 unlocked device: `user://chaine.cfg` is in the app's private storage, like `config.json` on the Mac.

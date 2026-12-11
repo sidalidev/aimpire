@@ -72,7 +72,8 @@ The phone is a window on the Mac: pair it from the Mac (see "Sync and relay").
 ### Updates
 
 The game checks `https://aimpire.sidali.dev/update.json` at launch and then once a day. When a newer version exists, an
-"Update" button appears: on the Mac it downloads the zip, checks its SHA-256 and shows it in Finder; on Android it
+"Update" button appears: on the Mac it checks the signature of the manifest entry, downloads the zip, checks its
+SHA-256 and shows it in Finder; on Android it
 downloads the APK, which Android installs only if it is signed with the same certificate. Turn it off in Settings,
 "Check for updates". On Android, Obtainium does the same from the GitHub releases.
 
@@ -152,7 +153,9 @@ AIMPIRE_PUBLIER=0 tools/release-android.sh   # build/AImpire.apk, signed with a 
 ```
 
 `AIMPIRE_PUBLIER=0` builds without publishing anything. An APK you build is signed with your own key, so Android will
-not install it over the official one (uninstall first).
+not install it over the official one (uninstall first). To publish Mac updates of your own build, create your signing
+key with `node tools/cle-maj.mjs` (in `~/.aimpire/update-key.pem`) and replace `CLE_PUBLIQUE` in `godot/update.gd` with
+the output of `node tools/cle-maj.mjs --godot`: the app refuses manifest entries signed by any other key.
 
 Tests:
 

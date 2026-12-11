@@ -8,7 +8,7 @@ import { encryptJson, decryptJson, deriveId, deriveWriteToken, fromWords, fromLi
 import { creerRelais } from '../../relay/server.js';
 
 async function banc({ etat = { tick: 1, villages: [], privacy: 'normal' } } = {}) {
-  const relais = creerRelais({ journal: () => {}, limites: { putParIdMs: 1 } });
+  const relais = creerRelais({ journal: () => {}, limites: { putParIdMs: 1, cmdsParIp: 20 } });
   await new Promise((r) => relais.server.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${relais.server.address().port}/`;
   const reglages = { privacy: 'normal' };

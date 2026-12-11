@@ -27,7 +27,7 @@ import { isIP } from 'node:net';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 
-export const VERSION = '0.6.0';
+export const VERSION = '0.7.0';
 
 const MINUTE = 60_000;
 const JOUR = 24 * 60 * MINUTE;
@@ -37,16 +37,20 @@ export const LIMITES = {
   maxBlob: 256 * 1024,           // PUT /blob : 256 Kio (un état mesuré fait 21 Ko gzippé, 32 Ko une fois bourré)
   maxCmd: 4 * 1024,              // POST /cmd : 4 Kio
   fileCmds: 20,                  // commandes en attente par id
+  cmdsParIp: 5,                  // commandes en attente par id venant d'une même IP (/64 en IPv6)
   maxIds: 500,                   // chaînes au total (au-delà : 507)
   attentesParId: 4,              // long-polls simultanés par id
   attentesTotal: 200,            // long-polls simultanés au total
+  attentesParIp: 4,              // long-polls simultanés par IP (/64 en IPv6), tous ids confondus
   attenteMaxS: 25,               // durée maximale d'un long-poll
   requetesParIp: 600, fenetreIpMs: 5 * MINUTE,
   putParIdMs: 1000,              // 1 PUT /blob par seconde et par id
   cmdParIp: 30, fenetreCmdMs: MINUTE,
   nouveauxIdsParIp: 10, fenetreNouveauxMs: JOUR,   // par IPv4, ou par /48 en IPv6 (un /64 ne coûte rien à un attaquant)
   nouveauxIdsTotal: 100,         // nouvelles chaînes par jour, toutes IP confondues
+  chainesParIp: 5,               // chaînes vivantes créées par une même IPv4 ou un même /48 (compte en mémoire seulement)
   purgeMs: 30 * JOUR,            // chaîne sans PUT depuis 30 jours : effacée
+  graceNonLueMs: 2 * JOUR,       // chaîne jamais lue (aucun GET /blob) 48 h après sa création : effacée
 };
 
 const RE_ID = /^[0-9a-f]{32}$/;
@@ -162,9 +166,16 @@ export function creerRelais(options = {}) {
   const versions = options.versions ? path.resolve(options.versions) : null;   // dossier des versions publiées (lecture seule)
   const demarre = maintenant();
 
-  /** id -> { empreinte, blob, etag, maj, cmds: Buffer[], attentes: Set } */
+  /**
+   * id -> { empreinte, blob, etag, maj, cree, lue, ipCle, cmds: { b: Buffer, ip }[], attentes: Set }
+   * `lue` : un client a lu le blob au moins une fois (GET /blob). `ipCle` : préfixe de l'IP qui a créé la chaîne, en mémoire
+   * seulement (jamais écrit ni journalisé), pour le plafond chainesParIp ; perdu au redémarrage.
+   */
   const chaines = new Map();
   let attentesTotal = 0;
+  const attentesParIp = new Map();   // clé d'IP -> long-polls en cours (mémoire seulement)
+  const chainesParIp = new Map();    // clé d'IP de création -> chaînes vivantes (mémoire seulement)
+  const compter = (m, cle, d) => { const n = (m.get(cle) || 0) + d; if (n > 0) m.set(cle, n); else m.delete(cle); };
 
   const parIp = new Fenetre(L.requetesParIp, L.fenetreIpMs);
   const putParId = new Fenetre(1, L.putParIdMs);
@@ -176,7 +187,7 @@ export function creerRelais(options = {}) {
   const fichier = (id) => path.join(dossier, id + '.json');
   function sauver(id, c) {
     if (!dossier) return;
-    try { ecrireAtomique(fichier(id), JSON.stringify({ empreinte: c.empreinte, maj: c.maj, blob: c.blob.toString('base64') })); }
+    try { ecrireAtomique(fichier(id), JSON.stringify({ empreinte: c.empreinte, maj: c.maj, cree: c.cree, lue: c.lue, blob: c.blob.toString('base64') })); }
     catch (e) { journal(`write error ${id.slice(0, 6)}…: ${e.message}`); }
   }
   function effacerFichier(id) {
@@ -192,14 +203,17 @@ export function creerRelais(options = {}) {
         const d = JSON.parse(fs.readFileSync(path.join(dossier, nom), 'utf8'));
         const blob = Buffer.from(String(d.blob || ''), 'base64');
         if (!/^[0-9a-f]{64}$/.test(d.empreinte) || !blobBienForme(blob)) continue;
-        chaines.set(m[1], { empreinte: d.empreinte, blob, etag: etagDe(blob), maj: Number(d.maj) || 0, cmds: [], attentes: new Set() });
+        const maj = Number(d.maj) || 0;
+        // fichier d'avant 0.7.0 (sans « lue ») : la chaîne est considérée comme lue, seule la purge des 30 jours s'applique
+        chaines.set(m[1], { empreinte: d.empreinte, blob, etag: etagDe(blob), maj, cree: Number(d.cree) || maj, lue: d.lue !== false,
+          ipCle: null, cmds: [], attentes: new Set() });
       } catch {}
     }
   }
 
   function purger() {
     const t = maintenant();
-    for (const [id, c] of chaines) if (t - c.maj > L.purgeMs) supprimer(id, c);
+    for (const [id, c] of chaines) if (t - c.maj > L.purgeMs || (!c.lue && t - c.cree > L.graceNonLueMs)) supprimer(id, c);
     for (const f of [parIp, putParId, cmdParIp, nouveauxParIp, nouveauxTotal]) f.nettoyer(t);
   }
   purger();
@@ -228,14 +242,15 @@ export function creerRelais(options = {}) {
 
   // --- Long-poll ---
   function liberer(c, a) {
-    if (c.attentes.delete(a)) { attentesTotal--; clearTimeout(a.minuteur); }
+    if (c.attentes.delete(a)) { attentesTotal--; compter(attentesParIp, a.ip, -1); clearTimeout(a.minuteur); }
   }
-  function attendre(res, c, secondes) {
-    if (c.attentes.size >= L.attentesParId || attentesTotal >= L.attentesTotal) return inchange(res, c);
-    const a = { res, minuteur: null };
+  function attendre(res, c, secondes, ip) {
+    if (c.attentes.size >= L.attentesParId || attentesTotal >= L.attentesTotal || (attentesParIp.get(ip) || 0) >= L.attentesParIp) return inchange(res, c);
+    const a = { res, ip, minuteur: null };
     a.minuteur = setTimeout(() => { liberer(c, a); inchange(res, c); }, secondes * 1000);
     c.attentes.add(a);
     attentesTotal++;
+    compter(attentesParIp, ip, 1);
     res.on('close', () => liberer(c, a));
   }
   function reveiller(c, faire) {
@@ -244,6 +259,7 @@ export function creerRelais(options = {}) {
 
   function supprimer(id, c) {
     chaines.delete(id);
+    if (c.ipCle) compter(chainesParIp, c.ipCle, -1);
     effacerFichier(id);
     reveiller(c, (res) => json(res, 404, { error: 'unknown chain' }));
   }
@@ -288,12 +304,14 @@ export function creerRelais(options = {}) {
     if (!cible) {
       if (idDuJeton(W) !== id) return json(res, 401, { error: 'write token missing or wrong' });   // id qui n'appartient pas à ce W
       if (chaines.size >= L.maxIds) return json(res, 507, { error: 'relay full' });
+      if ((chainesParIp.get(ipNouveaux) || 0) >= L.chainesParIp) return trop(res, 3600, 'too many chains from this address');
       const sn = nouveauxParIp.attente(ipNouveaux, maintenant()) || nouveauxTotal.attente('tous', maintenant());
       if (sn) return trop(res, sn, 'too many new chains');
       nouveauxParIp.noter(ipNouveaux, maintenant());
       nouveauxTotal.noter('tous', maintenant());
-      cible = { empreinte: empreinte(W), blob: null, etag: '', maj: 0, cmds: [], attentes: new Set() };
+      cible = { empreinte: empreinte(W), blob: null, etag: '', maj: 0, cree: maintenant(), lue: false, ipCle: ipNouveaux, cmds: [], attentes: new Set() };
       chaines.set(id, cible);
+      compter(chainesParIp, ipNouveaux, 1);
     }
     const sp = putParId.essayer(id, maintenant());
     if (sp) return trop(res, sp);
@@ -305,14 +323,16 @@ export function creerRelais(options = {}) {
     json(res, 200, { ok: true, etag: cible.etag });
   }
 
-  function getBlob(req, res, id, url) {
+  function getBlob(req, res, id, url, ip) {
     const c = chaines.get(id);
     if (!c) return json(res, 404, { error: 'unknown chain' });
+    if (!c.blob) return json(res, 404, { error: 'unknown chain' });   // créée à l'instant, premier blob pas encore écrit
+    if (!c.lue) { c.lue = true; sauver(id, c); }   // un téléphone l'a lue : elle échappe à la purge des 48 h
     const inm = req.headers['if-none-match'];
     if (inm !== c.etag) return envoyerBlob(res, c);
     const w = Math.min(L.attenteMaxS, Math.max(0, Math.floor(Number(url.searchParams.get('wait')) || 0)));
     if (!w) return inchange(res, c);
-    attendre(res, c, w);
+    attendre(res, c, w, ip);
   }
 
   function deleteBlob(req, res, id) {
@@ -335,7 +355,8 @@ export function creerRelais(options = {}) {
     const cible = chaines.get(id);
     if (!cible) return json(res, 404, { error: 'unknown chain' });
     if (cible.cmds.length >= L.fileCmds) return trop(res, 5, 'command queue full');
-    cible.cmds.push(r.corps);
+    if (cible.cmds.filter((x) => x.ip === ip).length >= L.cmdsParIp) return trop(res, 5, 'command queue full');
+    cible.cmds.push({ b: r.corps, ip });
     json(res, 202, { ok: true });
   }
 
@@ -343,7 +364,7 @@ export function creerRelais(options = {}) {
     const c = chaines.get(id);
     if (!c) return json(res, 404, { error: 'unknown chain' });
     if (!jetonValide(req, c)) return json(res, 401, { error: 'write token missing or wrong' });
-    const cmds = c.cmds.map((b) => b.toString('base64'));
+    const cmds = c.cmds.map((x) => x.b.toString('base64'));
     c.cmds = [];
     json(res, 200, { cmds });
   }
@@ -416,7 +437,7 @@ export function creerRelais(options = {}) {
     const route = `${req.method} ${url.pathname}`;
     switch (route) {
       case 'PUT /blob': return putBlob(req, res, id, cleIp(brute, 3));
-      case 'GET /blob': return getBlob(req, res, id, url);
+      case 'GET /blob': return getBlob(req, res, id, url, ip);
       case 'DELETE /blob': return deleteBlob(req, res, id);
       case 'POST /cmd': return postCmd(req, res, id, ip);
       case 'GET /cmd': return getCmd(req, res, id);

@@ -2,12 +2,13 @@ extends Node
 # Mises à jour : lit https://aimpire.sidali.dev/update.json au démarrage puis une fois par jour (réglage « maj_auto »,
 # activé par défaut). Si la version publiée pour cette plateforme dépasse celle de l'app (application/config/version),
 # un toast l'annonce et les boutons « Mettre à jour » (HUD et réglages) apparaissent.
-#   - Mac : le jeu télécharge le zip lui-même, vérifie son SHA-256 contre le manifeste, puis le montre dans le Finder.
+#   - Mac : l'entrée "mac" du manifeste doit porter une signature valide (voir CLE_PUBLIQUE) ; sinon elle est ignorée.
+#     Le jeu télécharge ensuite le zip lui-même, vérifie son SHA-256 contre l'entrée signée, puis le montre dans le Finder.
 #     Un fichier dont l'empreinte ne correspond pas est supprimé, jamais montré.
 #   - Android : le bouton ouvre l'URL de l'APK ; le navigateur la télécharge puis Android propose de l'installer.
 #     Android refuse d'installer par-dessus l'app un APK signé par un autre certificat : un fichier modifié ne passe pas.
 # Le manifeste (relay/server.js, écrit par tools/publier-maj.mjs) :
-#   { "version": "0.5.0", "mac": { "url", "sha256", "version"? }, "android": { "url", "sha256", "version"? }, "notes": "…" }
+#   { "version": "0.5.0", "mac": { "url", "sha256", "version"?, "signature" }, "android": { "url", "sha256", "version"? }, "notes": "…" }
 # La version d'une plateforme l'emporte sur celle du haut (une plateforme peut avoir une version de retard).
 # Seules les URL de la même origine que le manifeste sont ouvertes ; une entrée sans sha256 valide est ignorée. Variable d'essai : AIMPIRE_UPDATE_URL.
 
@@ -22,10 +23,27 @@ const TAILLE_MAX := 64 * 1024
 const TAILLE_MAX_PAQUET := 512 * 1024 * 1024
 const DOSSIER_MAJ := "user://maj"
 
+# Clé publique des mises à jour. La clé privée reste hors ligne chez le développeur (tools/cle-maj.mjs,
+# ~/.aimpire/update-key.pem) et signe chaque entrée publiée par tools/publier-maj.mjs : un serveur compromis peut servir
+# un autre zip et son empreinte, pas une signature. Godot 4 ne vérifie pas Ed25519 (mbedTLS) : RSA 3072, PKCS#1 v1.5 avec
+# SHA-256, ce que Crypto.verify sait faire. Android n'en dépend pas : le système refuse un APK signé par un autre certificat.
+const CLE_PUBLIQUE := """-----BEGIN PUBLIC KEY-----
+MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA3Q9MyC1aZZUKeLEJnCCB
+vrfL8OzOhAuVeXHcWuU2HyY/BtZ+0GOfB0ASjIrOiwrkXOqykFzKhawMFGP26cqs
+HVYWSLE7NxUD9HhhpldsSNsqRXAoj4gUQh6zucUcCDvJl4qBfJ9M3kQnLZi+IDQE
+ar4tY3JsBbpuQJI6lpkX9O+k27gdgPuE/GOF5KW2EAMVHObIIrAlfP7tqBwIN54G
+A3vST3UWoKD45ZW8oOb7xdZfeRtQ5BesQC4TRcnOQxKfGCK18rP9M3zxjRDJnfxI
+0HIK1KpBFyJ5Qgn0zs8VLMTr90ZuMvpNCkmVE5ja1gEcOJv/rtKIDEavY0oxjc89
+m9yTpUGA0UBGVlOQVNxQGW88Sx8UwLXPk+i/uHU32XwKt8jFIgA/Di8CtA0ZzEbi
+J+/G//JnkYYb4ztnM4xEx7qG7QGxTYIILJrUoRNQpF4n9PHqr/iFUDrk9hYWu1qR
+JTHL9oAScXe+CtZQ24BihfWfsdcLTEvE4CTAQJ6mrQahAgMBAAE=
+-----END PUBLIC KEY-----"""
+
 var main: Node = null
 var url_manifeste := URL_PAR_DEFAUT
 var active := true
-var disponible := {}             # {"version", "url", "notes"} si une version plus récente existe, sinon vide
+var disponible := {}             # {"version", "url", "sha256", "notes"} si une version plus récente existe, sinon vide
+var cle_publique := CLE_PUBLIQUE # les tests en passent une autre
 var derniere_erreur := ""
 var _http := HTTPRequest.new()
 var _http_paquet: HTTPRequest = null
@@ -79,8 +97,29 @@ static func origine(url: String) -> String:
 			return sc + hote.to_lower() + "/"
 	return ""
 
-# Lit un manifeste : {"version", "url", "notes"} si la plateforme a une version plus récente que `installee`, sinon {}.
-static func analyser(texte: String, installee: String, plat: String, origine_manifeste: String) -> Dictionary:
+# Message signé pour une entrée, identique à tools/publier-maj.mjs (messageSigne).
+static func message_signe(plat: String, version: String, url: String, sha: String) -> String:
+	return "\n".join(PackedStringArray(["aimpire-update-v1", plat, version, url, sha]))
+
+# Vérifie la signature RSA PKCS#1 v1.5 SHA-256 (base64) d'un message avec une clé publique PEM.
+static func signature_valide(message: String, signature: String, cle_pem: String) -> bool:
+	var sig := signature.strip_edges()
+	if sig.length() < 64 or sig.length() > 2048 or RegEx.create_from_string("^[A-Za-z0-9+/]+={0,2}$").search(sig) == null:
+		return false
+	var cle := CryptoKey.new()
+	if cle.load_from_string(cle_pem, true) != OK:
+		return false
+	var brut := Marshalls.base64_to_raw(sig)
+	if brut.is_empty():
+		return false
+	var ctx := HashingContext.new()
+	ctx.start(HashingContext.HASH_SHA256)
+	ctx.update(message.to_utf8_buffer())
+	return Crypto.new().verify(HashingContext.HASH_SHA256, ctx.finish(), brut, cle)
+
+# Lit un manifeste : {"version", "url", "sha256", "notes"} si la plateforme a une version plus récente que `installee`,
+# sinon {}. Mac : l'entrée doit être signée par `cle_pem` (version, URL et sha256 tels qu'écrits dans le manifeste).
+static func analyser(texte: String, installee: String, plat: String, origine_manifeste: String, cle_pem := CLE_PUBLIQUE) -> Dictionary:
 	if plat == "" or origine_manifeste == "":
 		return {}
 	var lecteur := JSON.new()   # parse() plutôt que parse_string() : pas d'erreur dans la console pour un fichier abîmé
@@ -104,6 +143,9 @@ static func analyser(texte: String, installee: String, plat: String, origine_man
 	if origine(url) != origine_manifeste or not url.substr(origine_manifeste.length() - 1).begins_with("/download/"):
 		return {}
 	if url.contains("?") or url.contains("#") or url.contains(" ") or url.contains(".."):
+		return {}
+	# Mac : sans signature valide, rien n'est proposé (une entrée non signée ou d'un autre signataire est ignorée)
+	if plat == "mac" and not signature_valide(message_signe(plat, version, url, sha), String(e.get("signature", "")), cle_pem):
 		return {}
 	var notes: String = String(d.get("notes", "")) if typeof(d.get("notes", "")) == TYPE_STRING else ""
 	return {"version": version.strip_edges().trim_prefix("v"), "url": url, "sha256": sha, "notes": notes.left(400)}
@@ -181,7 +223,7 @@ func _sur_reponse(resultat: int, code: int, _entetes: PackedStringArray, corps: 
 	derniere_erreur = ""
 	_planifier(JOUR_S)
 	var avant: String = String(disponible.get("version", ""))
-	disponible = analyser(corps.get_string_from_utf8(), version_installee(), _plateforme_effective(), origine(url_manifeste))
+	disponible = analyser(corps.get_string_from_utf8(), version_installee(), _plateforme_effective(), origine(url_manifeste), cle_publique)
 	_maj_boutons()
 	disponible_change.emit()
 	var v: String = String(disponible.get("version", ""))

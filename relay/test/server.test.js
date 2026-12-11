@@ -31,7 +31,7 @@ test('santé et page d\'accueil sans script', async () => {
   try {
     const h = await (await fetch(base + '/health')).json();
     assert.equal(h.ok, true);
-    assert.equal(h.version, '0.6.0');
+    assert.equal(h.version, '0.7.0');
     assert.equal(h.ids, 0);
     const r = await fetch(base + '/');
     assert.equal(r.status, 200);
@@ -271,7 +271,8 @@ test('persistance : un fichier par id rechargé au démarrage, purge après 30 j
   await put(a.base, b);
   await a.fin();
   const enregistre = JSON.parse(fs.readFileSync(path.join(a.dossier, ID + '.json'), 'utf8'));
-  assert.deepEqual(Object.keys(enregistre).sort(), ['blob', 'empreinte', 'maj']);
+  assert.deepEqual(Object.keys(enregistre).sort(), ['blob', 'cree', 'empreinte', 'lue', 'maj']);
+  assert.equal(enregistre.lue, false, 'pas encore lue');
   assert.equal(enregistre.empreinte.length, 64);
   assert.ok(!JSON.stringify(enregistre).includes(W), 'W n\'est jamais écrit en clair');
   const r = await demarrer({ dossier: a.dossier, maintenant: () => t });
@@ -285,6 +286,84 @@ test('persistance : un fichier par id rechargé au démarrage, purge après 30 j
     assert.equal((await fetch(r.base + '/blob', { headers: entetes() })).status, 404);
     assert.equal(fs.existsSync(path.join(a.dossier, ID + '.json')), false);
   } finally { await r.fin(); }
+});
+
+test('chaîne jamais lue : purgée 48 h après sa création, une chaîne lue reste', async () => {
+  let t = Date.now();
+  const a = await demarrer({ maintenant: () => t });
+  try {
+    const s2 = genererSecret();
+    assert.equal((await put(a.base, blob())).status, 200);
+    assert.equal((await put(a.base, encryptJson(s2, {}), deriveWriteToken(s2), deriveId(s2))).status, 200);
+    assert.equal((await fetch(a.base + '/blob', { headers: entetes() })).status, 200, 'ID lue par un téléphone');
+    assert.equal(JSON.parse(fs.readFileSync(path.join(a.dossier, ID + '.json'), 'utf8')).lue, true, 'lecture enregistrée');
+    t += 47 * 3600_000;
+    a.relais.purger();
+    assert.equal(a.relais.chaines.size, 2, 'encore dans le délai');
+    t += 2 * 3600_000;
+    a.relais.purger();
+    assert.equal(a.relais.chaines.has(ID), true, 'chaîne lue gardée');
+    assert.equal(a.relais.chaines.has(deriveId(s2)), false, 'chaîne jamais lue effacée');
+    assert.equal(fs.existsSync(path.join(a.dossier, deriveId(s2) + '.json')), false);
+    // le Mac qui publie encore la recrée à son PUT suivant (même W), comme une nouvelle chaîne
+    t += 1000;
+    assert.equal((await put(a.base, encryptJson(s2, {}), deriveWriteToken(s2), deriveId(s2))).status, 200);
+  } finally { await a.fin(); }
+  // fichier d'une version précédente, sans « lue » : traité comme lu (les chaînes déjà appairées ne sont pas purgées)
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'relais-test-'));
+  fs.writeFileSync(path.join(d, ID + '.json'), JSON.stringify({ empreinte: 'a'.repeat(64), maj: t, blob: blob().toString('base64') }));
+  const b = await demarrer({ dossier: d, maintenant: () => t });
+  try {
+    t += 3 * 24 * 3600_000;
+    b.relais.purger();
+    assert.equal(b.relais.chaines.has(ID), true);
+  } finally { await b.fin(); }
+});
+
+test('chaînes vivantes par IP : plafond durable, libéré par la suppression', async () => {
+  let t = Date.now();
+  const { base, fin } = await demarrer({ maintenant: () => t, confianceProxy: true, limites: { chainesParIp: 2, nouveauxIdsParIp: 10, putParIdMs: 1 } });
+  try {
+    const creer = async (ip, s = genererSecret()) => ({ s, code: (await put(base, encryptJson(s, {}), deriveWriteToken(s), deriveId(s), { 'X-Forwarded-For': ip })).status });
+    const un = await creer('1.1.1.1');
+    assert.equal(un.code, 200);
+    assert.equal((await creer('1.1.1.1')).code, 200);
+    t += 2 * 24 * 3600_000;   // la fenêtre du quota journalier est passée, le plafond tient toujours
+    const refus = await creer('1.1.1.1');
+    assert.equal(refus.code, 429, 'troisième chaîne vivante pour la même IP');
+    assert.equal((await creer('2001:db8:1:1::1')).code, 200, 'autre adresse');
+    assert.equal((await fetch(base + '/blob', { method: 'DELETE', headers: entetes(deriveId(un.s), deriveWriteToken(un.s), { 'X-Forwarded-For': '1.1.1.1' }) })).status, 200);
+    assert.equal((await creer('1.1.1.1')).code, 200, 'place libérée par la suppression');
+  } finally { await fin(); }
+});
+
+test('POST /cmd et long-polls : plafonds par IP', async () => {
+  const { base, fin } = await demarrer({ confianceProxy: true, limites: { cmdsParIp: 2, attentesParIp: 2, putParIdMs: 1 } });
+  try {
+    const cmd = () => encryptJson(S, { type: 'cmd', ts: Date.now(), nonce: '0'.repeat(32) });
+    const post = (ip) => fetch(base + '/cmd', { method: 'POST', headers: entetes(ID, null, { 'X-Forwarded-For': ip }), body: cmd() });
+    const etag = (await (await put(base, blob())).json()).etag;
+    assert.equal((await post('6.6.6.6')).status, 202);
+    assert.equal((await post('6.6.6.6')).status, 202);
+    assert.equal((await post('6.6.6.6')).status, 429, 'une IP ne prend pas toute la file');
+    assert.equal((await post('2001:db8:9:9::1')).status, 202, 'le téléphone garde sa place');
+    assert.equal((await fetch(base + '/cmd', { headers: entetes(ID, W) })).status, 200);
+    assert.equal((await post('6.6.6.6')).status, 202, 'file vidée par le Mac');
+
+    const ctl = new AbortController();
+    const attente = (ip) => fetch(base + '/blob?wait=20', { headers: entetes(ID, null, { 'If-None-Match': etag, 'X-Forwarded-For': ip }), signal: ctl.signal }).catch(() => null);
+    const deux = [attente('6.6.6.6'), attente('6.6.6.6')];
+    await attendreMs(200);
+    const t0 = Date.now();
+    assert.equal((await fetch(base + '/blob?wait=20', { headers: entetes(ID, null, { 'If-None-Match': etag, 'X-Forwarded-For': '6.6.6.6' }) })).status, 304);
+    assert.ok(Date.now() - t0 < 1000, 'troisième attente de la même IP : 304 tout de suite');
+    const autre = attente('7.7.7.7');
+    await attendreMs(200);
+    assert.equal((await put(base, blob())).status, 200);
+    assert.equal((await autre).status, 200, 'une autre IP attend normalement');
+    ctl.abort();
+    await Promise.all(deux);
+  } finally { await fin(); }
 });
 
 // --- Mises à jour : /update.json et /download/<fichier> ---

@@ -15,9 +15,11 @@ not paired, and screen sharing (discreet mode removes names, paths and titles be
   private storage, not in the Keystore. Malware running as you can read both.
 - Session logs in `~/.claude` are readable by any program running as you. AImpire only reads them.
 - Detailed voices, when you turn them on, send short sentences to ElevenLabs.
-- Updates: the SHA-256 is checked against the manifest served by the same host, which is not signed. A compromised
-  server could serve a matching file. On Android, the OS refuses an update signed by another certificate. The Mac app is
-  signed ad hoc, so macOS gives no such guarantee.
+- Updates: on the Mac, each manifest entry is signed with an offline key (RSA 3072, PKCS#1 v1.5 with SHA-256, the
+  public key is built into the app) and the zip must match the signed SHA-256, so a compromised server cannot announce
+  its own zip. It can still withhold updates or replay an older signed entry, which the app ignores unless it is newer
+  than the installed version. The release notes shown in the tooltip are not signed. The Mac app itself is signed ad
+  hoc, so macOS adds no guarantee of its own. On Android, the OS refuses an update signed by another certificate.
 
 **Post-quantum**: symmetric cryptography only (AES-256, HMAC-SHA256, 128-bit secret), no key exchange to break.
 

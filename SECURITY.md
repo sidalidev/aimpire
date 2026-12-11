@@ -21,7 +21,9 @@ Check a downloaded APK with `apksigner verify --print-certs aimpire-<version>.ap
 AImpire shows the first 8 and last 4 characters of the fingerprint, read from the installed APK.
 
 macOS: the app is signed ad hoc (no Apple Developer ID yet), so there is no certificate to compare. Check the SHA-256 of
-the zip against the `.sha256` file of the GitHub release, or against `https://aimpire.sidali.dev/update.json`.
+the zip against the `.sha256` file of the GitHub release, or against `https://aimpire.sidali.dev/update.json`. Since
+0.8.2 the app only offers an update whose manifest entry is signed with the offline update key; its public key is
+`CLE_PUBLIQUE` in `godot/update.gd`.
 
 ## Scope
 
